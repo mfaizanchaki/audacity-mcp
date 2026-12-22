@@ -1,0 +1,63 @@
+# Hardened Headless Audacity 3.7.x MCP Runtime (Ubuntu 26.04)
+# Runs offline (--network=none) as non-root UID 1000 with immutable /app code,
+# Xvfb, isolated null-sink PulseAudio, FFmpeg 8, Nyquist v4, and 300+ LV2/LADSPA plugins.
+FROM docker.io/library/ubuntu:26.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      audacity \
+      xvfb \
+      xdotool \
+      x11-utils \
+      ffmpeg \
+      python3 \
+      python3-pil \
+      sqlite3 \
+      pulseaudio \
+      libasound2-plugins \
+      swh-plugins \
+      calf-plugins \
+      tap-plugins \
+      zam-plugins \
+      lsp-plugins-lv2 \
+      fonts-dejavu-core \
+      dbus-x11 \
+      tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Route ALSA default to container-local null-sink PulseAudio so PortAudio sees a real 48 kHz duplex device
+RUN printf 'pcm.!default {\n  type pulse\n  fallback "sysdefault"\n}\nctl.!default {\n  type pulse\n  fallback "sysdefault"\n}\n' > /etc/asound.conf
+
+# Keep /app owned by root (immutable at runtime); grant non-root UID 1000 ownership only to /state and /work
+RUN mkdir -p /app/audacity_mcp /work /state/config/audacity /state/data/audacity /state/data/audacity-mcp/recovered_unsaved /state/tmp/audacity-mcp \
+    && chown -R 1000:1000 /state /work \
+    && chmod 0750 /state /work
+
+COPY docker/audacity_seed.cfg /app/audacity_seed.cfg
+COPY docker/pulse_null.pa /app/pulse_null.pa
+COPY docker/entrypoint.sh /app/entrypoint.sh
+COPY src/audacity_mcp/ /app/audacity_mcp/
+
+RUN chown -R root:root /app \
+    && chmod 0755 /app /app/audacity_mcp /app/entrypoint.sh \
+    && chmod 0644 /app/audacity_seed.cfg /app/pulse_null.pa /app/audacity_mcp/*.py
+
+USER 1000:1000
+
+ENV HOME=/state \
+    XDG_CONFIG_HOME=/state/config \
+    XDG_DATA_HOME=/state/data \
+    XDG_CACHE_HOME=/state/cache \
+    TMPDIR=/state/tmp \
+    DISPLAY=:99 \
+    PULSE_SERVER=unix:/state/tmp/pulse-native \
+    SDL_AUDIODRIVER=dummy \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    AUDACITY_MODE=daemon \
+    AUDACITY_ALLOWED_ROOTS=/work:/state/tmp/audacity-mcp:/state/data/audacity-mcp/recovered_unsaved
+
+WORKDIR /app
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]
+CMD ["python3", "-m", "audacity_mcp.engine", "--daemon"]

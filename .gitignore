@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+dist/
+build/
+*.egg-info/
+.DS_Store
+*.aup3
+*.aup3-wal
+*.aup3-shm
+*.aup3unsaved*
+.pytest_cache/

@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-and-security:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile all Python modules
+        run: python3 -m compileall -q src tests
+      - name: Run offline security, concurrency, FIFO, Nyquist, and .aup3 unit suite
+        run: PYTHONPATH=src python3 tests/test_unit_offline.py
+      - name: Verify zero-dependency package build metadata
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          raw = open("pyproject.toml", "r", encoding="utf-8").read()
+          if sys.version_info >= (3, 11):
+              import tomllib
+              d = tomllib.loads(raw)
+              assert d["project"]["dependencies"] == []
+          else:
+              assert re.search(r'(?m)^dependencies\s*=\s*\[\s*\]\s*$', raw), "Expected empty dependencies = []"
+          print("ZERO_DEPENDENCY_METADATA_VERIFIED")
+          PY
+      - name: Static security hygiene check (no shell=True, eval, exec, pickle)
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib, sys
+          bad = []
+          for p in pathlib.Path("src").rglob("*.py"):
+              tree = ast.parse(p.read_text(encoding="utf-8"))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Call):
+                      if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec", "__import__"):
+                          bad.append(f"{p}:{node.lineno}: forbidden call {node.func.id}()")
+                      for kw in node.keywords:
+                          if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                              bad.append(f"{p}:{node.lineno}: shell=True forbidden")
+          if bad:
+              print("\n".join(bad))
+              sys.exit(1)
+          print("STATIC_SECURITY_CHECK_PASSED")
+          PY

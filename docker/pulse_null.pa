@@ -1,0 +1,5 @@
+# Isolated container-local PulseAudio null-sink (zero host audio / network access; cookie auth)
+load-module module-native-protocol-unix socket=/state/tmp/pulse-native
+load-module module-null-sink sink_name=audacity_null rate=48000 channels=2 sink_properties=device.description=AudacityNullSink
+set-default-sink audacity_null
+set-default-source audacity_null.monitor

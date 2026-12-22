@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audacity-mcp"
+version = "1.0.0"
+description = "Self-healing, self-learning 1:1 Audacity 3.7.x MCP server with zero Python dependencies."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mcp", "audacity", "audio", "dsp", "model-context-protocol", "nyquist", "lv2", "ladspa", "ffmpeg"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio :: Editors",
+]
+
+[project.urls]
+Homepage = "https://github.com/mfaizanchaki/audacity-mcp"
+Repository = "https://github.com/mfaizanchaki/audacity-mcp"
+Issues = "https://github.com/mfaizanchaki/audacity-mcp/issues"
+
+[project.scripts]
+audacity-mcp = "audacity_mcp.server:main"
+audacity-mcp-daemon = "audacity_mcp.engine:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
