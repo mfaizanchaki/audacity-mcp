@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audacity-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Self-healing, self-learning 1:1 Audacity 3.7.x MCP server with zero Python dependencies."
 readme = "README.md"
 license = "MIT"

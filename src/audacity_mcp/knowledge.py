@@ -120,13 +120,17 @@ SEED_ENTRIES: list[dict[str, Any]] = [
         "id": "seed-noise-reduction-2pass",
         "kind": "recipe",
         "commands": ["NoiseReduction"],
-        "title": "NoiseReduction is a 2-pass command controlled via NoiseReduction preferences",
+        "title": "NoiseReduction 3.7.x reads Gain/ReductionChoice prefs at startup and caches profiles in RAM",
         "detail": (
-            "Pass 1 on a noise-only selection captures the spectral profile. "
-            "Pass 2 on target audio applies reduction using [Effects/NoiseReduction] "
-            "preferences (NoiseGain, Sensitivity, FreqSmoothing, Method) reloaded into memory."
+            "Audacity 3.7.x NoiseReductionBase::Settings::PrefsIO reads [Effects/NoiseReduction] "
+            "Gain, Sensitivity, FreqSmoothing, and ReductionChoice (0=Reduce, 1=Residue) at startup, "
+            "not mid-session. Pass 1 on a noise-only selection captures the profile; Pass 2 reduces target audio."
         ),
-        "remediation": "Use audacity_repair_fx(effect='noise_reduction', noise_start=..., noise_end=...).",
+        "remediation": (
+            "Use audacity_repair_fx(effect='noise_reduction', noise_start=..., noise_end=...), which writes "
+            "exact 3.7.x keys, checkpoint-reloads headless Audacity if settings changed or a profile was cached, "
+            "and explicitly selects full wave audio for Pass 2 when start/end are omitted."
+        ),
         "source": "verified-3.7",
     },
     {

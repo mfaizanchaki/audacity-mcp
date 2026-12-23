@@ -98,7 +98,7 @@ def main() -> int:
 
     client = McpClient(args.cmd)
     r = Runner()
-    test_dir = "/work/test_run"
+    test_dir = f"/work/test_run_{int(time.time())}"
 
     try:
         def t_handshake():
@@ -197,18 +197,22 @@ def main() -> int:
             client.tool("audacity_generate", {"generator": "tone", "frequency": 440, "amplitude": 0.5, "start": 1.5, "duration": 2.0, "new_track": True})
             client.tool("audacity_track", {"action": "mix_and_render"})
             before_noise = client.tool("audacity_analyze", {"analyzer": "measure_audio", "start": 0.1, "end": 1.1})
+            before_tail = client.tool("audacity_analyze", {"analyzer": "measure_audio", "start": 3.6, "end": 3.95})
+            # Omit start/end intentionally to verify Pass 2 reduces full track (not just 0.0..1.2)
             nr = client.tool("audacity_repair_fx", {
                 "effect": "noise_reduction",
                 "noise_start": 0.0, "noise_end": 1.2,
-                "start": 0.0, "end": 4.0,
                 "noise_gain_db": 18.0, "sensitivity": 6.0, "freq_smoothing": 3,
             })
             assert nr["ok"] is True
             after_noise = client.tool("audacity_analyze", {"analyzer": "measure_audio", "start": 0.1, "end": 1.1})
+            after_tail = client.tool("audacity_analyze", {"analyzer": "measure_audio", "start": 3.6, "end": 3.95})
             drop_db = before_noise["stats"]["rms_level_db"] - after_noise["stats"]["rms_level_db"]
-            assert drop_db >= 5.5
-            return {"noise_drop_db": round(drop_db, 2)}
-        r.check("07. 2-Pass NoiseReduction (verified >=5.5 dB drop)", t_noise_reduction)
+            tail_drop_db = before_tail["stats"]["rms_level_db"] - after_tail["stats"]["rms_level_db"]
+            assert drop_db >= 14.0, f"Expected >=14 dB real NR drop, got {drop_db:.2f} dB"
+            assert tail_drop_db >= 14.0, f"Pass 2 failed to cover tail outside profile span: {tail_drop_db:.2f} dB"
+            return {"noise_drop_db": round(drop_db, 2), "tail_drop_db": round(tail_drop_db, 2), "reloaded": nr.get("reloaded_for_settings")}
+        r.check("07. 2-Pass NoiseReduction (verified >=14 dB full-track drop)", t_noise_reduction)
 
         def t_time_pitch_fx():
             client.tool("audacity_project", {"action": "new"})

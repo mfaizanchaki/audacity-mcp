@@ -590,6 +590,160 @@ def test_nonblocking_fifo_and_atomic_transactions() -> None:
         eng_mod.MAX_TXN_SECONDS = old_max
 
 
+def test_noise_reduction_v101_keys_reload_and_selection() -> None:
+    """Verify real Audacity 3.7.x NoiseReduction keys, startup config reader (incl. non-finite guard),
+    SQLite-verified checkpoint reload, Pass-1 abort safety, daemon checkpoint ownership, and Pass-2 full-track selection."""
+    with tempfile.TemporaryDirectory() as td:
+        old_cfg = os.environ.get("AUDACITY_CONFIG_DIR")
+        old_tmp = os.environ.get("AUDACITY_TMP_WORK_DIR")
+        old_roots = os.environ.get("AUDACITY_ALLOWED_ROOTS")
+        os.environ["AUDACITY_CONFIG_DIR"] = td
+        os.environ["AUDACITY_TMP_WORK_DIR"] = td
+        os.environ["AUDACITY_ALLOWED_ROOTS"] = td
+        try:
+            # 1. Valid audacity.cfg parsing + non-finite/OverflowError guard
+            cfg_file = os.path.join(td, "audacity.cfg")
+            with open(cfg_file, "w", encoding="utf-8") as f:
+                f.write("[Effects/NoiseReduction]\nGain=24.0\nSensitivity=7.5\nFreqSmoothing=4\nReductionChoice=0\n")
+            eng = AudacityEngine(mode="local")
+            assert eng._read_nr_boot_settings() == {"Gain": 24.0, "Sensitivity": 7.5, "FreqSmoothing": 4, "ReductionChoice": 0}
+
+            with open(cfg_file, "w", encoding="utf-8") as f:
+                f.write("[Effects/NoiseReduction]\nGain=24.0\nSensitivity=7.5\nFreqSmoothing=inf\nReductionChoice=0\n")
+            assert eng._read_nr_boot_settings() is None
+
+            # 2. Owned checkpoint cleanup cleans ONLY its own directory on release and shutdown()
+            sibling = os.path.join(td, "_audmcp_nr_other_session")
+            owned = os.path.join(td, "_audmcp_nr_owned")
+            owned2 = os.path.join(td, "_audmcp_nr_owned2")
+            os.makedirs(sibling)
+            os.makedirs(owned)
+            os.makedirs(owned2)
+            eng.set_nr_checkpoint_dir(owned)
+            eng.set_nr_checkpoint_dir(owned2)
+            assert not os.path.exists(owned), "Replaced owned checkpoint dir should be cleaned"
+            assert os.path.isdir(owned2)
+            eng.shutdown()
+            assert not os.path.exists(owned2), "shutdown() must clean owned checkpoint dir"
+            assert os.path.isdir(sibling), "Sibling session checkpoint dir must NOT be touched"
+
+            def _write_valid_aup3(path: str) -> None:
+                c = sqlite3.connect(path)
+                c.execute("CREATE TABLE project(id INTEGER PRIMARY KEY, dict BLOB, doc BLOB)")
+                c.execute("INSERT INTO project(id, dict, doc) VALUES (1, X'01', ?)", (b"<project/>",))
+                c.commit()
+                c.close()
+
+            # 3. Happy path: SQLite-verified checkpoint reload, original_project_path + save_hint, real keys, Pass-2 full span
+            calls: list[tuple[str, str, dict]] = []
+
+            class FakeClient:
+                mode = "daemon"
+                fail_pass1 = False
+                fail_save = False
+                corrupt_save = False
+                fail_open = False
+                partial_track_loss = False
+                wave_count = 2
+                reopened = False
+
+                def call(self, op: str, args: dict | None = None, timeout: float = 30.0):
+                    calls.append(("call", op, dict(args or {})))
+                    if op == "get_info" and (args or {}).get("info_type") == "Tracks":
+                        n = 1 if (self.reopened and self.partial_track_loss) else self.wave_count
+                        return [{"kind": "wave", "start": 0.0, "end": 4.0, "selected": 1} for _ in range(n)]
+                    if op == "status":
+                        return {
+                            "active_project_path": "/work/original.aup3",
+                            "noise_reduction": {"boot_settings": {"Gain": 6.0, "Sensitivity": 6.0, "FreqSmoothing": 3, "ReductionChoice": 0}, "profile_used": False},
+                        }
+                    return {"ok": True}
+
+                def send(self, cid: str, params: dict | None = None, **kwargs):
+                    p = dict(params or {})
+                    calls.append(("send", cid, p))
+                    if cid == "SaveCopy":
+                        if self.fail_save:
+                            return {"ok": False, "status": "Failed!"}
+                        if self.corrupt_save:
+                            with open(p["Filename"], "wb") as fh:
+                                fh.write(b"NOT A VALID SQLITE DATABASE")
+                            return {"ok": True, "command": cid}
+                        _write_valid_aup3(p["Filename"])
+                    if cid == "OpenProject2":
+                        self.reopened = True
+                        if self.fail_open:
+                            return {"ok": False, "status": "Failed!"}
+                    if cid == "NoiseReduction" and self.fail_pass1:
+                        return {"ok": False, "status": "Failed!", "output": "profile too short"}
+                    return {"ok": True, "command": cid}
+
+            fc = FakeClient()
+            res = handle_tool(
+                fc,  # type: ignore[arg-type]
+                "audacity_repair_fx",
+                {"effect": "noise_reduction", "noise_start": 0.0, "noise_end": 1.0, "noise_gain_db": 22.0, "sensitivity": 7.0, "freq_smoothing": 4},
+            )
+            assert res["ok"] is True
+            assert res["reloaded_for_settings"] is True
+            assert res["original_project_path"] == "/work/original.aup3"
+            assert "/work/original.aup3" in res["save_hint"]
+            pref_writes = {p["Name"]: p["Value"] for kind, op, p in calls if kind == "send" and op == "SetPreference"}
+            assert pref_writes["/Effects/NoiseReduction/Gain"] == "22.0"
+            assert pref_writes["/Effects/NoiseReduction/Sensitivity"] == "7.0"
+            assert pref_writes["/Effects/NoiseReduction/FreqSmoothing"] == "4"
+            assert pref_writes["/Effects/NoiseReduction/ReductionChoice"] == "0"
+            assert "/Effects/NoiseReduction/NoiseGain" not in pref_writes
+            assert "/Effects/NoiseReduction/Method" not in pref_writes
+            select_times = [(p.get("Start"), p.get("End")) for kind, op, p in calls if kind == "send" and op == "SelectTime"]
+            assert select_times[-2] == (0.0, 1.0), f"Pass 1 span wrong: {select_times}"
+            assert select_times[-1] == (0.0, 4.0), f"Pass 2 failed to re-select full track: {select_times}"
+
+            # 4. SaveCopy failure AND corrupt SQLite checkpoint both abort BEFORE restart & clean up dir
+            for mode_attr in ("fail_save", "corrupt_save"):
+                calls.clear()
+                fc_bad = FakeClient()
+                setattr(fc_bad, mode_attr, True)
+                before_dirs = set(os.listdir(td))
+                try:
+                    handle_tool(fc_bad, "audacity_repair_fx", {"effect": "noise_reduction", "noise_start": 0.0, "noise_end": 1.0, "noise_gain_db": 18.0})  # type: ignore[arg-type]
+                    raise AssertionError(f"Expected {mode_attr} to raise")
+                except Exception:
+                    pass
+                assert not any(op == "restart" for _, op, _ in calls), f"Must not restart on {mode_attr}"
+                assert set(os.listdir(td)) == before_dirs, f"{mode_attr} leaked checkpoint directory"
+
+            # 5. OpenProject2 failure & partial track loss (2 -> 1) abort without running NoiseReduction
+            for mode_attr in ("fail_open", "partial_track_loss"):
+                calls.clear()
+                fc_drop = FakeClient()
+                setattr(fc_drop, mode_attr, True)
+                try:
+                    handle_tool(fc_drop, "audacity_repair_fx", {"effect": "noise_reduction", "noise_start": 0.0, "noise_end": 1.0, "noise_gain_db": 18.0})  # type: ignore[arg-type]
+                    raise AssertionError(f"Expected {mode_attr} to raise RuntimeError")
+                except RuntimeError:
+                    pass
+                assert not any(op == "NoiseReduction" for _, op, _ in calls)
+
+            # 6. Pass 1 failure aborts immediately without running Pass 2
+            calls.clear()
+            fc_p1 = FakeClient()
+            fc_p1.fail_pass1 = True
+            try:
+                handle_tool(fc_p1, "audacity_repair_fx", {"effect": "noise_reduction", "noise_start": 0.0, "noise_end": 1.0, "noise_gain_db": 18.0, "reload_if_needed": False})  # type: ignore[arg-type]
+                raise AssertionError("Expected Pass 1 failure to abort")
+            except RuntimeError:
+                pass
+            nr_calls = [op for _, op, _ in calls if op == "NoiseReduction"]
+            assert len(nr_calls) == 1, f"Pass 2 must NOT run when Pass 1 fails (saw {len(nr_calls)} calls)"
+        finally:
+            for k, v in (("AUDACITY_CONFIG_DIR", old_cfg), ("AUDACITY_TMP_WORK_DIR", old_tmp), ("AUDACITY_ALLOWED_ROOTS", old_roots)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_command_serialization_and_injection()
     test_path_containment_and_symlink_escapes()
@@ -600,4 +754,5 @@ if __name__ == "__main__":
     test_json_sanitizer_ledger_and_aup3()
     test_stdio_jsonrpc_resilience()
     test_nonblocking_fifo_and_atomic_transactions()
+    test_noise_reduction_v101_keys_reload_and_selection()
     print("ALL_OFFLINE_UNIT_TESTS_PASSED")

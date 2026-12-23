@@ -539,6 +539,7 @@ TOOLS: list[dict[str, Any]] = [
                 "noise_gain_db": {"type": "number", "default": 12.0},
                 "sensitivity": {"type": "number", "default": 6.0},
                 "freq_smoothing": {"type": "integer", "default": 3},
+                "reload_if_needed": {"type": "boolean", "default": True, "description": "In headless mode, checkpoint-save and restart Audacity when NoiseReduction Gain/Sensitivity/FreqSmoothing changed or a prior profile is cached so Audacity 3.7.x loads exact settings"},
                 "threshold": {"type": "number"},
                 "width": {"type": "integer"},
                 "gain_db": {"type": "number"},
@@ -810,6 +811,13 @@ def _make_temp_wav(prefix: str) -> str:
     fd, path = tempfile.mkstemp(prefix=prefix, suffix=".wav", dir=_ensure_tmp_dir())
     os.close(fd)
     return path
+
+
+def _make_nr_checkpoint_path() -> tuple[str, str]:
+    """Create a private 0700 temp directory for a non-existent checkpoint.aup3 (avoids SaveCopy overwrite errors)."""
+    tmp_dir = tempfile.mkdtemp(prefix="_audmcp_nr_", dir=_ensure_tmp_dir())
+    os.chmod(tmp_dir, 0o700)
+    return tmp_dir, os.path.join(tmp_dir, "checkpoint.aup3")
 
 
 def _validate_bit_depth(val: Any) -> str | None:
@@ -1341,6 +1349,8 @@ def handle_tool(client: DaemonClient, name: str, args: dict[str, Any]) -> Any:
                 raw_p += ".aup3"
             p = validate_path(raw_p, allow_create_parent=True)
             res = client.send("SaveProject2", {"Filename": p, "AddToHistory": bool(args.get("add_to_history", False))}, timeout=60.0)
+            if res.get("ok"):
+                client.call("set_nr_checkpoint", {"dir": None})
             return {"ok": res["ok"], "path": p, "size_bytes": os.path.getsize(p) if os.path.exists(p) else 0, "result": res}
         if act == "backup_copy":
             raw_p = str(args["path"])
@@ -2001,31 +2011,114 @@ def handle_tool(client: DaemonClient, name: str, args: dict[str, Any]) -> Any:
         if eff == "noise_reduction":
             if args.get("noise_start") is None or args.get("noise_end") is None:
                 raise ValueError("noise_reduction requires noise_start and noise_end (noise-only profile span in seconds)")
-            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/NoiseGain", "Value": str(float(args.get("noise_gain_db", 12.0)))})
-            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/Sensitivity", "Value": str(float(args.get("sensitivity", 6.0)))})
-            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/FreqSmoothing", "Value": str(int(args.get("freq_smoothing", 3)))})
-            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/Method", "Value": "0", "Reload": True})
+            noise_s = float(args["noise_start"])
+            noise_e = float(args["noise_end"])
+            if not (math.isfinite(noise_s) and math.isfinite(noise_e)) or noise_s < 0 or noise_e <= noise_s:
+                raise ValueError("noise_start must be >= 0 and noise_end must be > noise_start")
+            gain_raw = float(args.get("noise_gain_db", 12.0))
+            sens_raw = float(args.get("sensitivity", 6.0))
+            if not (math.isfinite(gain_raw) and math.isfinite(sens_raw)):
+                raise ValueError("noise_gain_db and sensitivity must be finite numbers")
+            gain_db = round(max(0.0, min(48.0, gain_raw)), 3)
+            sens = round(max(0.0, min(24.0, sens_raw)), 3)
+            smooth = max(0, min(6, int(args.get("freq_smoothing", 3))))
+            choice = 0  # 0 = Reduce
 
+            # Ensure at least one wave track exists before mutating prefs or restarting
+            tracks_before = client.call("get_info", {"info_type": "Tracks"}) or []
+            wave_before = [t for t in tracks_before if isinstance(t, dict) and t.get("kind") == "wave"]
+            if not wave_before:
+                raise ValueError("Project has no audio tracks. Import audio or run audacity_generate first.")
+
+            # Real Audacity 3.7.x NoiseReductionBase::Settings::PrefsIO keys
+            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/Gain", "Value": str(gain_db)})
+            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/Sensitivity", "Value": str(sens)})
+            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/FreqSmoothing", "Value": str(smooth)})
+            client.send("SetPreference", {"Name": "/Effects/NoiseReduction/ReductionChoice", "Value": str(choice), "Reload": True})
+
+            desired = {"Gain": gain_db, "Sensitivity": sens, "FreqSmoothing": smooth, "ReductionChoice": choice}
+            st = client.call("status") or {}
+            prev_active_project = st.get("active_project_path") if isinstance(st, dict) else None
+            nr_state = st.get("noise_reduction") if isinstance(st, dict) else {}
+            nr_state = nr_state if isinstance(nr_state, dict) else {}
+            needs_reload = (nr_state.get("boot_settings") != desired) or bool(nr_state.get("profile_used"))
+            reloaded = False
+
+            if needs_reload and client.mode != "local" and bool(args.get("reload_if_needed", True)):
+                chk_dir, chk_path = _make_nr_checkpoint_path()
+                try:
+                    sv = client.send("SaveCopy", {"Filename": chk_path}, timeout=60.0)
+                    if not sv.get("ok") or not os.path.isfile(chk_path):
+                        raise RuntimeError(f"Failed to save checkpoint before NoiseReduction reload: {sv}")
+                    # Verify SQLite .aup3 checkpoint integrity BEFORE restarting the live Audacity session
+                    chk_info = inspect_aup3(chk_path, integrity_check=True)
+                    if not chk_info.get("integrity_ok"):
+                        raise RuntimeError(f"Checkpoint .aup3 failed SQLite integrity check before reload: {chk_info}")
+                except Exception:
+                    shutil.rmtree(chk_dir, ignore_errors=True)
+                    raise
+
+                # Restart Audacity cleanly while daemon assumes ownership of ONLY this checkpoint dir
+                client.call("restart", {"purge_unsaved": False, "keep_nr_checkpoint_dir": chk_dir}, timeout=60.0)
+                op = client.send("OpenProject2", {"Filename": chk_path, "AddToHistory": False}, timeout=60.0)
+                tracks_after = client.call("get_info", {"info_type": "Tracks"}) or []
+                wave_after = [t for t in tracks_after if isinstance(t, dict) and t.get("kind") == "wave"]
+                if not (op.get("ok") or op.get("recovered_from_snapshot")) or len(wave_after) < len(wave_before):
+                    raise RuntimeError(
+                        f"Failed to restore wave tracks after NoiseReduction reload "
+                        f"(expected >= {len(wave_before)}, got {len(wave_after)}; checkpoint preserved at {chk_path})"
+                    )
+                reloaded = True
+
+            # Pass 1: Capture clean spectral noise profile on noise_start..noise_end
             if args.get("track") is not None:
                 client.send("SelectTracks", {"Track": int(args["track"]), "TrackCount": int(args.get("track_count", 1)), "Mode": "Set"})
             else:
                 _select_all_wave_tracks(client)
-            client.send("SelectTime", {"Start": float(args["noise_start"]), "End": float(args["noise_end"]), "RelativeTo": "ProjectStart"})
+            client.send("SelectTime", {"Start": noise_s, "End": noise_e, "RelativeTo": "ProjectStart"})
             pass1 = client.send("NoiseReduction", timeout=60.0)
+            if not pass1.get("ok"):
+                raise RuntimeError(
+                    f"NoiseReduction Pass 1 (profile capture) failed; aborting Pass 2 to avoid applying a stale profile: "
+                    f"{pass1.get('output') or pass1.get('status')}"
+                )
 
-            _apply_selection(client, args, auto_select_all=True, require_wave_track=True)
+            # Pass 2: Explicitly select target span (or ALL wave audio when start/end omitted;
+            # never stay stuck on Pass 1's noise_start..noise_end selection!)
+            if args.get("start") is not None or args.get("end") is not None:
+                _apply_selection(client, args, auto_select_all=False, require_wave_track=True)
+            elif args.get("track") is not None:
+                client.send("SelectTracks", {"Track": int(args["track"]), "TrackCount": int(args.get("track_count", 1)), "Mode": "Set"})
+                client.send("SelTrackStartToEnd")
+            else:
+                _select_all_wave_tracks(client)
             pass2 = client.send("NoiseReduction", timeout=90.0)
-            return {
-                "ok": pass1["ok"] and pass2["ok"],
-                "noise_profile_span": [float(args["noise_start"]), float(args["noise_end"])],
+
+            res_obj: dict[str, Any] = {
+                "ok": bool(pass1["ok"] and pass2["ok"]),
+                "noise_profile_span": [noise_s, noise_e],
                 "settings": {
-                    "noise_gain_db": float(args.get("noise_gain_db", 12.0)),
-                    "sensitivity": float(args.get("sensitivity", 6.0)),
-                    "freq_smoothing": int(args.get("freq_smoothing", 3)),
+                    "noise_gain_db": gain_db,
+                    "sensitivity": sens,
+                    "freq_smoothing": smooth,
+                    "reduction_choice": choice,
                 },
+                "reloaded_for_settings": reloaded,
                 "pass1_profile": pass1,
                 "pass2_reduce": pass2,
             }
+            if reloaded and prev_active_project:
+                res_obj["original_project_path"] = prev_active_project
+                res_obj["save_hint"] = (
+                    f"Session reloaded from an isolated temp checkpoint; save explicitly to {prev_active_project!r} "
+                    "via audacity_project(action='save', path=...) to persist edits back to your project file."
+                )
+            if needs_reload and not reloaded:
+                res_obj["note"] = (
+                    "Audacity 3.7.x loads /Effects/NoiseReduction/{Gain,Sensitivity,FreqSmoothing,ReductionChoice} "
+                    "at startup. Restart desktop Audacity (or keep reload_if_needed=true in headless mode) to apply changed values."
+                )
+            return res_obj
 
         _apply_selection(client, args, auto_select_all=bool(args.get("auto_select", True)), require_wave_track=True)
         if eff == "click_removal":

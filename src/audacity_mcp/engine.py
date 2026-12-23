@@ -28,6 +28,7 @@ import errno
 import fcntl
 import glob
 import json
+import math
 import os
 import posixpath
 import re
@@ -739,6 +740,9 @@ class AudacityEngine:
         self._commands_executed: int = 0
         self.active_project_path: str | None = None
         self.quarantined_unsaved: list[str] = []
+        self._nr_boot_settings: dict[str, Any] | None = None
+        self._nr_profile_used: bool = False
+        self._nr_checkpoint_dir: str | None = None
 
         self.commands_catalog: list[dict[str, Any]] = []
         self.commands_by_id: dict[str, dict[str, Any]] = {}
@@ -841,6 +845,70 @@ class AudacityEngine:
         with os.fdopen(fd, "w", encoding="utf-8") as dst:
             dst.write("\n".join(out_lines) + "\n")
         os.replace(tmp_cfg, cfg_path)
+
+    def _read_nr_boot_settings(self) -> dict[str, Any] | None:
+        """Read [Effects/NoiseReduction] settings that Audacity 3.7.x loads via Settings::PrefsIO at startup."""
+        cfg_path = os.path.join(_default_config_dir(), "audacity.cfg")
+        if not os.path.isfile(cfg_path) or os.path.islink(cfg_path):
+            return None
+        try:
+            text = open(cfg_path, "r", encoding="utf-8", errors="replace").read()
+        except OSError:
+            return None
+        in_sec = False
+        raw: dict[str, str] = {}
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                in_sec = s == "[Effects/NoiseReduction]"
+                continue
+            if in_sec and "=" in s:
+                k, v = s.split("=", 1)
+                raw[k.strip()] = v.strip()
+        if not {"Gain", "Sensitivity", "FreqSmoothing", "ReductionChoice"}.issubset(raw):
+            return None
+        try:
+            g = float(raw["Gain"])
+            s_val = float(raw["Sensitivity"])
+            sm = float(raw["FreqSmoothing"])
+            rc = float(raw["ReductionChoice"])
+            if not all(math.isfinite(x) for x in (g, s_val, sm, rc)):
+                return None
+            return {
+                "Gain": round(g, 3),
+                "Sensitivity": round(s_val, 3),
+                "FreqSmoothing": int(sm),
+                "ReductionChoice": int(rc),
+            }
+        except (ValueError, OverflowError):
+            return None
+
+    def set_nr_checkpoint_dir(self, path: str | None) -> None:
+        """Track the single daemon-owned temp checkpoint directory and clean any prior owned dir safely."""
+        with self._lock:
+            old = self._nr_checkpoint_dir
+            new_real = os.path.realpath(path) if path else None
+            if old and old != new_real:
+                self._cleanup_owned_nr_checkpoint(old)
+            self._nr_checkpoint_dir = new_real
+
+    @staticmethod
+    def _cleanup_owned_nr_checkpoint(dir_path: str | None) -> None:
+        if not dir_path:
+            return
+        try:
+            tmp_root = os.path.realpath(_default_tmp_work_dir())
+            real_p = os.path.realpath(dir_path)
+            if (
+                os.path.commonpath([real_p, tmp_root]) == tmp_root
+                and real_p != tmp_root
+                and os.path.basename(real_p).startswith("_audmcp_nr_")
+                and not os.path.islink(real_p)
+                and os.path.isdir(real_p)
+            ):
+                shutil.rmtree(real_p, ignore_errors=True)
+        except (OSError, ValueError):
+            pass
 
     def _ensure_pulseaudio(self) -> None:
         if self.mode != "headless":
@@ -1130,6 +1198,8 @@ class AudacityEngine:
         with self._lock:
             t0 = time.monotonic()
             if self.mode == "local":
+                self._nr_boot_settings = self._read_nr_boot_settings()
+                self._nr_profile_used = False
                 self._open_pipes(timeout=5.0)
                 self._started_at = time.time()
                 self.refresh_catalog()
@@ -1149,6 +1219,8 @@ class AudacityEngine:
             for attempt in range(2):
                 self._terminate_audacity()
                 self._sync_module_config()
+                self._nr_boot_settings = self._read_nr_boot_settings()
+                self._nr_profile_used = False
                 self._ensure_pulseaudio()
                 self._ensure_xvfb()
                 quarantined.extend(
@@ -1235,6 +1307,8 @@ class AudacityEngine:
     def shutdown(self) -> None:
         with self._lock:
             self._terminate_audacity()
+            self._cleanup_owned_nr_checkpoint(self._nr_checkpoint_dir)
+            self._nr_checkpoint_dir = None
             if self._xvfb is not None:
                 try:
                     self._xvfb.terminate()
@@ -1480,6 +1554,17 @@ class AudacityEngine:
                     if recovered_modal and not res["ok"]:
                         res["ok"] = True
                         res["recovered_from_snapshot"] = True
+                    if cid == "SaveProject2" and self._nr_checkpoint_dir:
+                        saved_real = os.path.realpath(self.active_project_path)
+                        chk_real = os.path.realpath(self._nr_checkpoint_dir)
+                        try:
+                            if os.path.commonpath([saved_real, chk_real]) != chk_real:
+                                self.set_nr_checkpoint_dir(None)
+                        except ValueError:
+                            self.set_nr_checkpoint_dir(None)
+
+            if cid.lower() == "noisereduction" and res["ok"]:
+                self._nr_profile_used = True
 
             if not res["ok"]:
                 # Record command ID and status only (avoid logging potentially sensitive argument payloads)
@@ -1744,6 +1829,10 @@ class AudacityEngine:
                 "heal_restarts": self._heal_count,
                 "modals_auto_healed": self._modal_heal_count,
                 "active_project_path": self.active_project_path,
+                "noise_reduction": {
+                    "boot_settings": self._nr_boot_settings,
+                    "profile_used": self._nr_profile_used,
+                },
                 "quarantined_unsaved": self.list_recovered_unsaved()[:10],
                 "catalog": {
                     "loaded": self._catalog_loaded,
@@ -1816,9 +1905,16 @@ class AudacityDaemonServer:
             }
         if op == "restart":
             purge = bool(args.get("purge_unsaved", False)) and os.environ.get("AUDACITY_ALLOW_PURGE_UNSAVED", "0").strip() == "1"
-            res = self.engine.start(quarantine_unsaved=not purge, purge_unsaved=purge)
-            self.engine.active_project_path = None
-            return {"ok": True, "result": res}
+            keep_dir = args.get("keep_nr_checkpoint_dir")
+            try:
+                res = self.engine.start(quarantine_unsaved=not purge, purge_unsaved=purge)
+                self.engine.active_project_path = None
+                return {"ok": True, "result": res}
+            finally:
+                self.engine.set_nr_checkpoint_dir(str(keep_dir) if keep_dir else None)
+        if op == "set_nr_checkpoint":
+            self.engine.set_nr_checkpoint_dir(args.get("dir"))
+            return {"ok": True, "result": True}
         if op == "refresh_catalog":
             return {"ok": True, "result": self.engine.refresh_catalog()}
         if op == "ledger":
